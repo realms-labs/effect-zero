@@ -179,7 +179,7 @@ const runMutation = Effect.fn(function* <TSchema extends ZeroSchema, TTransactio
   );
   const mutator = yield* registry.pipe(
     Option.filter(
-      (u): u is Mutator.Mutator<unknown, unknown, unknown, never> =>
+      (u): u is Mutator.Mutator<unknown, unknown, unknown, unknown, never> =>
         Predicate.isFunction(u) && Predicate.hasProperty(u, "mutatorName"),
     ),
     Effect.fromOption(() => new MutatorNotFoundError({ name: mutation.name })),

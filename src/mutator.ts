@@ -24,16 +24,16 @@ export const RegistryTypeId = Symbol.for(prefixId("MutatorRegistry"));
 
 /**
  * A mutator that isn't part of a registry yet, made with {@link make}. Like `defineMutator`, it gets its name
- * from its path in the {@link registry}. `R` is the services its body requires, and `RD` the services decoding its
- * payload requires.
+ * from its path in the {@link registry}. `A` is what its body returns, `R` the services its body requires, and `RD`
+ * the services decoding its payload requires.
  */
-export interface Definition<Type, Encoded, E, R, RD = never> {
+export interface Definition<Type, Encoded, A, E, R, RD = never> {
   readonly payload: Schema.Codec<Type, Encoded, RD>;
-  readonly mutator: (args: Type) => Effect.Effect<unknown, E, R>;
+  readonly mutator: (args: Type) => Effect.Effect<A, E, R>;
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: upper bound to allow everything
-export type AnyDefinition = Definition<any, any, any, any, any>;
+export type AnyDefinition = Definition<any, any, any, any, any, any>;
 
 export type Definitions = { readonly [key: string]: AnyDefinition | Definitions };
 
@@ -41,7 +41,7 @@ export type Definitions = { readonly [key: string]: AnyDefinition | Definitions 
  * A registered mutator. Calling it encodes `args` and returns a request for `ZfxClient.mutate(zero, request)`, or
  * for Zero's own `zero.mutate(request)`. It is also a Zero `Mutator`, so the registry can be passed to Zero.
  */
-export interface Mutator<Type, Encoded, E, R, RD = never> extends Definition<Type, Encoded, E, R, RD> {
+export interface Mutator<Type, Encoded, A, E, R, RD = never> extends Definition<Type, Encoded, A, E, R, RD> {
   (args: Type): MutateRequest<Type>;
   readonly mutatorName: string;
   /** Runs the mutator for Zero, which calls it with the transaction and the `context` from `ZfxClient.make`. */
@@ -54,18 +54,18 @@ export interface Mutator<Type, Encoded, E, R, RD = never> extends Definition<Typ
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: upper bound to allow everything
-export type AnyMutator = Mutator<any, any, any, any, any>;
+export type AnyMutator = Mutator<any, any, any, any, any, any>;
 
 /** A request to run a mutator, for `ZfxClient.mutate` or Zero's own `zero.mutate`. */
 // biome-ignore lint/suspicious/noExplicitAny: compatible with any Zero instance's `zero.mutate`
 export type MutateRequest<Type> = ZeroMutateRequest<any, any, any, any> & {
-  // biome-ignore lint/suspicious/noExplicitAny: the encoded args, errors and services don't matter to the caller
-  readonly mutator: Mutator<Type, any, any, any>;
+  // biome-ignore lint/suspicious/noExplicitAny: the encoded args, result, errors and services don't matter to the caller
+  readonly mutator: Mutator<Type, any, any, any, any>;
 };
 
 type Tree<D> = {
-  readonly [K in keyof D]: D[K] extends Definition<infer Type, infer Encoded, infer E, infer R, infer RD>
-    ? Mutator<Type, Encoded, E, R, RD>
+  readonly [K in keyof D]: D[K] extends Definition<infer Type, infer Encoded, infer A, infer E, infer R, infer RD>
+    ? Mutator<Type, Encoded, A, E, R, RD>
     : Tree<D[K]>;
 };
 
@@ -85,7 +85,7 @@ type Keys<T> = Exclude<Extract<keyof T, string>, "~">;
 
 /** The services a registry's mutators require: their bodies' and their payloads'. */
 // biome-ignore lint/suspicious/noExplicitAny: matches any mutator
-export type Requirements<T> = T extends Mutator<any, any, any, infer R, infer RD>
+export type Requirements<T> = T extends Mutator<any, any, any, any, infer R, infer RD>
   ? R | RD
   : { [K in Keys<T>]: Requirements<T[K]> }[Keys<T>];
 
@@ -102,7 +102,7 @@ export type ZeroSchemaOf<T extends AnyRegistry> = Transaction<T> extends ClientT
 export const make = <Type, Encoded, RD = never, A = unknown, E = never, R = never>(options: {
   readonly payload: Schema.Codec<Type, Encoded, RD, never>;
   readonly mutator: (args: NoInfer<Type>) => Effect.Effect<A, E, R>;
-}): Definition<Type, Encoded, E, R, RD> => options;
+}): Definition<Type, Encoded, A, E, R, RD> => options;
 
 /**
  * Registers mutators under their path, like Zero's `defineMutators`: `{ todo: { create } }` registers
@@ -127,11 +127,11 @@ export const registry = <TTransaction extends AnyClientTransaction, const D exte
 const isDefinition = (u: unknown): u is AnyDefinition =>
   Predicate.hasProperty(u, "payload") && Schema.isSchema(u.payload);
 
-const makeMutator = <Type, Encoded, E, R, RD>(
+const makeMutator = <Type, Encoded, A, E, R, RD>(
   transaction: AnyClientTransaction,
   name: string,
-  definition: Definition<Type, Encoded, E, R, RD>,
-): Mutator<Type, Encoded, E, R, RD> => {
+  definition: Definition<Type, Encoded, A, E, R, RD>,
+): Mutator<Type, Encoded, A, E, R, RD> => {
   const run = (args: unknown, tx: ZeroTransaction<ZeroSchema>) =>
     Schema.decodeUnknownEffect(definition.payload)(args).pipe(
       Effect.catchTag("SchemaError", (error) => new ClientArgsParseError({ cause: Cause.fail(error) })),
@@ -148,7 +148,7 @@ const makeMutator = <Type, Encoded, E, R, RD>(
       Effect.asVoid,
     );
 
-  const mutator: Mutator<Type, Encoded, E, R, RD> = Object.assign(
+  const mutator: Mutator<Type, Encoded, A, E, R, RD> = Object.assign(
     (args: Type) =>
       // A Zero `MutateRequest`, whose brand only exists at the type level.
       ({ mutator, args: Schema.encodeSync(definition.payload)(args), "~": "MutateRequest" }) as MutateRequest<Type>,
@@ -175,7 +175,7 @@ const makeMutator = <Type, Encoded, E, R, RD>(
 };
 
 type Overrides<T> = {
-  readonly [K in Keys<T>]?: T[K] extends Mutator<infer Type, infer _Encoded, infer _E, infer _R, infer _RD>
+  readonly [K in Keys<T>]?: T[K] extends Mutator<infer Type, infer _Encoded, infer _A, infer _E, infer _R, infer _RD>
     ? // biome-ignore lint/suspicious/noExplicitAny: any server implementation
       (args: Type) => Effect.Effect<unknown, any, any>
     : Overrides<T[K]>;
@@ -201,7 +201,7 @@ export const server = <TRegistry extends AnyRegistry, const O extends Overrides<
 ): ServerMutators<TRegistry, O> => ({ registry, overrides });
 
 // biome-ignore lint/suspicious/noExplicitAny: matches any mutator
-type PayloadRequirements<T> = T extends Mutator<any, any, any, any, infer RD> ? RD : never;
+type PayloadRequirements<T> = T extends Mutator<any, any, any, any, any, infer RD> ? RD : never;
 
 type ServerTreeRequirements<T, O, ClientTransactionId> = {
   [K in Keys<T>]: T[K] extends AnyMutator
