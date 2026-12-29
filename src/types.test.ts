@@ -97,6 +97,26 @@ describe("Type tests", () => {
       expectTypeOf(mutators.messages.create.mutatorName).toEqualTypeOf<string>();
     });
 
+    it("a registered mutator's body keeps its return type", () => {
+      const returning = Mutator.registry(clientTransaction, {
+        messages: {
+          delete: Mutator.make({
+            payload: Schema.Struct({ id: Schema.String }),
+            mutator: Effect.fn(function* ({ id }) {
+              yield* clientTransaction.use(async () => {});
+              return { id, position: 1 };
+            }),
+          }),
+        },
+      });
+      const body = returning.messages.delete.mutator({ id: "1" });
+      expectTypeOf<Effect.Success<typeof body>>().toEqualTypeOf<{ id: string; position: number }>();
+      const executed = body.pipe(serverTransaction.execute);
+      expectTypeOf<Effect.Success<typeof executed>>().toEqualTypeOf<{ id: string; position: number }>();
+      // Zero still accepts the registry and its requests.
+      expectTypeOf(returning.messages.delete({ id: "1" })).toExtend<ZeroMutateRequest<any, any, any, any>>();
+    });
+
     it("mutate's outcomes fail with Zero's error details", () => {
       const mutation = Client.mutate({} as any, mutators.transformArgs({ at: new Date() }));
       expectTypeOf<Effect.Success<typeof mutation>>().toExtend<Client.Mutation>();
