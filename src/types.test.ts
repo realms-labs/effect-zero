@@ -119,10 +119,44 @@ describe("Type tests", () => {
 
     it("mutate's outcomes fail with Zero's error details", () => {
       const mutation = Client.mutate({} as any, mutators.transformArgs({ at: new Date() }));
-      expectTypeOf<Effect.Success<typeof mutation>>().toExtend<Client.Mutation>();
-      expectTypeOf<Effect.Error<Client.Mutation["client"]>>().toEqualTypeOf<Client.MutationError>();
-      expectTypeOf<Effect.Error<Client.Mutation["server"]>>().toEqualTypeOf<Client.MutationError>();
+      type Mutation = Effect.Success<typeof mutation>;
+      expectTypeOf<Mutation>().toExtend<Client.Mutation>();
+      expectTypeOf<Effect.Success<Mutation["server"]>>().toEqualTypeOf<void>();
+      expectTypeOf<Effect.Error<Mutation["client"]>>().toEqualTypeOf<Client.MutationError>();
+      expectTypeOf<Effect.Error<Mutation["server"]>>().toEqualTypeOf<Client.MutationError>();
       expectTypeOf<Effect.Services<typeof mutation>>().toEqualTypeOf<never>();
+    });
+
+    it("mutate's outcomes carry a mutator's success and error", () => {
+      class MessageLimitExceeded extends Schema.TaggedError<MessageLimitExceeded>()("MessageLimitExceeded", {
+        resetsAt: DateFromNumber,
+      }) {}
+      const resultMutators = Mutator.registry(clientTransaction, {
+        create: Mutator.make({
+          payload: Schema.String,
+          success: Schema.Struct({ at: DateFromNumber }),
+          error: MessageLimitExceeded,
+          mutator: Effect.fn(function* () {
+            yield* clientTransaction.use(async () => {});
+            return { at: new Date() };
+          }),
+        }),
+      });
+      const mutation = Client.mutate({} as any, resultMutators.create("a"));
+      type Mutation = Effect.Success<typeof mutation>;
+      expectTypeOf<Effect.Success<Mutation["client"]>>().toEqualTypeOf<void>();
+      expectTypeOf<Effect.Success<Mutation["server"]>>().toEqualTypeOf<{ readonly at: Date }>();
+      expectTypeOf<Effect.Error<Mutation["client"]>>().toEqualTypeOf<MessageLimitExceeded | Client.MutationError>();
+      expectTypeOf<Effect.Error<Mutation["server"]>>().toEqualTypeOf<
+        MessageLimitExceeded | Client.MutationError | Client.SuccessDecodeError
+      >();
+
+      // The body and an override must both return the success.
+      // @ts-expect-error
+      Mutator.make({ payload: Schema.String, success: Schema.Number, mutator: () => Effect.succeed("a") });
+      // @ts-expect-error
+      Mutator.server(resultMutators, { create: () => Effect.succeed("a") });
+      Mutator.server(resultMutators, { create: () => Effect.succeed({ at: new Date() }) });
     });
 
     it("the registry's requirements propagate, without its client transaction", () => {

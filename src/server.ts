@@ -3,7 +3,7 @@ import type {
   Schema as ZeroSchema,
   ServerTransaction as ZeroServerTransaction,
 } from "@rocicorp/zero";
-import { ApplicationError, handleMutateRequest, handleQueryRequest, OutOfOrderMutation } from "@rocicorp/zero/server";
+import { handleMutateRequest, handleQueryRequest, OutOfOrderMutation } from "@rocicorp/zero/server";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Data from "effect/Data";
@@ -19,6 +19,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Str from "effect/String";
 import type * as Unify from "effect/Unify";
+import { makeApplicationError } from "./internal/application-error.js";
 import * as LogSink from "./internal/log-sink.js";
 import { TransactCallbackNotInvokedError, TransactCommitError, TransactInternalError } from "./internal/server.js";
 import * as ServerSynchronizationContext from "./internal/server-synchronization-context.js";
@@ -81,8 +82,17 @@ export const handleMutate = Effect.fn(function* <
     try: () =>
       handleMutateRequest({
         dbProvider: transaction[DatabaseSymbol],
-        handler: (transact_, mutation) =>
-          Effect.gen(function* () {
+        handler: (transact_, mutation) => {
+          const mutator = getNodeByName(mutators.registry, mutation.name).pipe(
+            Option.filter(
+              (u): u is MutatorWithoutServices => Predicate.isFunction(u) && Predicate.hasProperty(u, "mutatorName"),
+            ),
+          );
+          const { success: successSchema, error: errorSchema } = Option.getOrElse(mutator, () => ({
+            success: Schema.Void,
+            error: Schema.Never,
+          }));
+          return Effect.gen(function* () {
             const response = yield* Deferred.make<Awaited<ReturnType<typeof transact_>>>();
 
             const transact = Effect.fn(function* <A, E, R>(
@@ -97,9 +107,17 @@ export const handleMutate = Effect.fn(function* <
                 try: (signal) =>
                   transact_((transaction) =>
                     fn(transaction).pipe(
-                      Effect.onExit((exit) => Ref.set(lastExit, Option.some(exit))),
-                      Effect.catchCause((cause) => Effect.die(makeApplicationError(cause))),
-                      Effect.asVoid,
+                      Effect.flatMap((success) =>
+                        Schema.encodeUnknownEffect(successSchema)(success).pipe(
+                          Effect.catchTag("SchemaError", (e) =>
+                            Effect.die(new SuccessEncodeError({ cause: Cause.fail(e) })),
+                          ),
+                          Effect.map((data) => ({ success, data })),
+                        ),
+                      ),
+                      Effect.onExit((exit) => Ref.set(lastExit, Option.some(Exit.map(exit, ({ success }) => success)))),
+                      Effect.map(({ data }) => data),
+                      Effect.catchCause((cause) => Effect.die(makeApplicationError(cause, errorSchema))),
                       (effect) => Effect.runPromiseWith(innerCtx)(effect, { signal }),
                     ),
                   ),
@@ -118,7 +136,12 @@ export const handleMutate = Effect.fn(function* <
               return yield* exit;
             }, ServerSynchronizationContext.guard);
 
-            const exit: Exit.Exit<unknown, unknown> = yield* runMutation(mutators, transaction, mutation).pipe(
+            const exit: Exit.Exit<unknown, unknown> = yield* runMutation(
+              mutator,
+              mutators.overrides,
+              transaction,
+              mutation,
+            ).pipe(
               ServerSynchronizationContext.finalize,
               Effect.provide([
                 Layer.succeed(transaction[ServerTransactionCallbackSymbol], { transact }),
@@ -142,16 +165,20 @@ export const handleMutate = Effect.fn(function* <
               Effect.flatten,
             );
           }).pipe(
-            Effect.catchCause((cause) => {
-              const error = cause.pipe(Cause.squash, (squashed) =>
-                TransactInternalError.is(squashed) ? Cause.squash(squashed.cause) : squashed,
+            Effect.catchCause((handlerCause) => {
+              const cause = handlerCause.pipe(Cause.squash, (e) =>
+                TransactInternalError.is(e) ? e.cause : handlerCause,
               );
+              const error = Cause.squash(cause);
               // Split out-of-order mutations from application errors, as `handleMutateRequest` expects.
-              return Effect.fail(error instanceof OutOfOrderMutation ? error : makeApplicationError(Cause.fail(error)));
+              return Effect.fail(
+                error instanceof OutOfOrderMutation ? error : makeApplicationError(cause, errorSchema),
+              );
             }),
             Effect.provide(ctx),
             Effect.runPromise,
-          ),
+          );
+        },
         query,
         body: body as ReadonlyJSONValue,
         userID: userId,
@@ -162,26 +189,26 @@ export const handleMutate = Effect.fn(function* <
 });
 
 /**
- * Runs a mutation: its override if it has one, or else its shared body in a server transaction. Like upstream, names
- * are split on "." or "|" (the separator of Zero's legacy custom mutators), at any depth. Their services aren't tracked
- * from here on: `handleMutate` already requires every implementation's.
+ * What a tree holds under a mutation's name. Like upstream, names are split on "." or "|" (the separator of Zero's
+ * legacy custom mutators), at any depth.
  */
+const getNodeByName = (tree: unknown, name: string) =>
+  Arr.reduce(Str.split(name, /[.|]/), Option.some(tree), (node, key) =>
+    // Only an object has keys to walk into; the callers make sure the walk ended at a mutator.
+    node.pipe(Option.filter(Predicate.isObject), Option.flatMap(Rec.get(key))),
+  );
+
+/** A registered mutator, without the services it requires: `handleMutate` already requires every implementation's. */
+type MutatorWithoutServices = Mutator.Mutator<unknown, unknown, unknown, unknown, never, never, unknown, unknown>;
+
+/** Runs a mutation: its override if it has one, or else its shared body in a server transaction. */
 const runMutation = Effect.fn(function* <TSchema extends ZeroSchema, TTransaction>(
-  mutators: Mutator.AnyServerMutators,
+  registeredMutator: Option.Option<MutatorWithoutServices>,
+  overrides: unknown,
   transaction: ServerTransaction.Context<TSchema, TTransaction>,
   mutation: Mutation,
 ) {
-  const { registry, overrides } = Rec.map(mutators, (root) =>
-    Arr.reduce(Str.split(mutation.name, /[.|]/), Option.some(root), (tree, key) =>
-      // Only an object has keys to walk into; the checks below make sure the walk ended at a mutator.
-      tree.pipe(Option.filter(Predicate.isObject), Option.flatMap(Rec.get(key))),
-    ),
-  );
-  const mutator = yield* registry.pipe(
-    Option.filter(
-      (u): u is Mutator.Mutator<unknown, unknown, unknown, unknown, never> =>
-        Predicate.isFunction(u) && Predicate.hasProperty(u, "mutatorName"),
-    ),
+  const mutator = yield* registeredMutator.pipe(
     Effect.fromOption(() => new MutatorNotFoundError({ name: mutation.name })),
   );
 
@@ -189,7 +216,7 @@ const runMutation = Effect.fn(function* <TSchema extends ZeroSchema, TTransactio
     Effect.catchTag("SchemaError", (e) => Effect.fail(new ServerArgsParseError({ cause: Cause.fail(e) }))),
   );
 
-  return yield* overrides.pipe(
+  return yield* getNodeByName(overrides, mutation.name).pipe(
     Option.filter((u): u is (args: unknown) => Effect.Effect<unknown, unknown> => Predicate.isFunction(u)),
     Option.match({
       onNone: () => transaction.execute(mutator.mutator(args)),
@@ -197,12 +224,6 @@ const runMutation = Effect.fn(function* <TSchema extends ZeroSchema, TTransactio
     }),
   );
 });
-
-export const makeApplicationError = (cause: Cause.Cause<unknown>) => {
-  const error = Cause.squash(cause);
-  const message = Predicate.isError(error) ? error.message : "Internal error";
-  return new ApplicationError(message, { cause: error });
-};
 
 class MutatorNotFoundError extends Data.TaggedError("MutatorNotFoundError")<{
   readonly name: string;
@@ -215,6 +236,18 @@ class MutatorNotFoundError extends Data.TaggedError("MutatorNotFoundError")<{
 class ServerArgsParseError extends Data.TaggedError("ServerArgsParseError")<{
   readonly cause: Cause.Cause<unknown>;
 }> {}
+
+/**
+ * A mutator's transaction returned something its `success` can't encode. The message reaches the client, so it leaves
+ * out the value, which the cause can hold.
+ */
+class SuccessEncodeError extends Data.TaggedError("SuccessEncodeError")<{
+  readonly cause: Cause.Cause<unknown>;
+}> {
+  override get message() {
+    return "Internal error";
+  }
+}
 
 class HandleMutateError extends Data.TaggedError("HandleMutateError")<{ readonly cause: Cause.Cause<unknown> }> {}
 

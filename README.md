@@ -159,7 +159,8 @@ const program = Effect.gen(function* () {
 `ZfxClient.mutate` sends the mutation with `zero.mutate(request)` as soon as it runs, with the same args Zero would
 send. A rejected mutation (Zero offline, or a mutator failing) fails `client` or `server` with a `MutationError`
 carrying Zero's error (`type: "zero" | "app"`, `message`, `details`) and its `origin` (`"client" | "server"`). As in
-Zero, a mutator's error survives as its name in `details`.
+Zero, a client mutator's error survives as its name in `details`. An error the mutator declares fails them as it is
+instead (see [Success and error](#success-and-error)).
 
 Each mutation is traced:
 - **`zero.mutation`** (with `zero.mutator`, `zero.clientID`, `zero.clientGroupID` and the connection state) spans the
@@ -172,6 +173,47 @@ Each mutation is traced:
 
 Zero's own `zero.mutate(request)` also works with these requests, but isn't traced and resolves Zero's result details
 instead of failing.
+
+#### Success and error
+
+A mutator can declare what its result carries to the client, with codecs that encode to JSON and need no services:
+
+```ts
+const builder = createBuilder(schema); // from `@rocicorp/zero`
+
+class TodoLimitExceeded extends Schema.TaggedError<TodoLimitExceeded>()("TodoLimitExceeded", {
+  resetsAt: Schema.DateTimeUtcFromMillis,
+}) {}
+
+const createTodo = ZfxMutator.make({
+  payload: Schema.Struct({ id: Schema.String, title: Schema.String }),
+  success: Schema.Struct({ createdAt: Schema.DateTimeUtcFromMillis }),
+  error: TodoLimitExceeded,
+  mutator: Effect.fn(function* ({ id, title }) {
+    const createdAt = yield* DateTime.now;
+    const todos = yield* clientTransaction.use((tx) => tx.run(builder.TodoTable));
+    if (todos.length >= 100) {
+      return yield* new TodoLimitExceeded({ resetsAt: DateTime.add(createdAt, { days: 1 }) });
+    }
+    yield* clientTransaction.use((tx) =>
+      tx.mutate.TodoTable.insert({ id, title, createdAt: DateTime.toEpochMillis(createdAt) }),
+    );
+    return { createdAt };
+  }),
+});
+
+// Effect<{ readonly createdAt: DateTime.Utc }, TodoLimitExceeded | MutationError | SuccessDecodeError>
+mutation.server;
+```
+
+- **`success`** is the value `mutation.server` succeeds with. Zero saves it in the mutation's transaction, so it's what
+  the effect given to `serverTransaction.execute` returns; changing it afterwards doesn't reach the client. If it
+  doesn't match the codec, the transaction rolls back. Zero writes a row for each value it sends, so declare a
+  `success` only if the client needs it. Zero can also lose the value when it reconnects: `mutation.server` then fails
+  with a `SuccessDecodeError`, though the server handled the mutation.
+- **`error`** is an error the mutator can fail with. `mutation.client` and `mutation.server` fail with it as it is, and
+  the transaction rolls back. If an override fails after its transaction, the mutation still succeeds. Undeclared errors
+  are still a `MutationError`. The codec must encode to an object, like a tagged error's.
 
 ## Synced queries
 
