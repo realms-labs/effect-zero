@@ -23,6 +23,7 @@ import {
   Chunk,
   Console,
   Data,
+  DateTime,
   Duration,
   Effect,
   Exit,
@@ -90,7 +91,24 @@ const transformArgsServer = vi.fn(
 
 class Unauthorized extends Data.TaggedError("Unauthorized") {}
 
+class MessageLimitExceeded extends Schema.TaggedError<MessageLimitExceeded>()("MessageLimitExceeded", {
+  resetsAt: Schema.DateTimeUtcFromMillis,
+}) {}
+
+const messageLimitExceeded = new MessageLimitExceeded({ resetsAt: DateTime.makeUnsafe("2027-01-03T12:00:00Z") });
+
+const insertMessage = (id: string) =>
+  clientTransaction.use(async (tx) => {
+    await tx.mutate.messages.insert({ id, body: "hello world" });
+  });
+
 const noop = ZfxMutator.make({ payload: Schema.Void, mutator: Effect.fn(function* () {}) });
+
+const insertWithDeclaredError = ZfxMutator.make({
+  payload: Schema.String,
+  error: MessageLimitExceeded,
+  mutator: insertMessage,
+});
 
 const mutators = ZfxMutator.registry(clientTransaction, {
   messages: {
@@ -161,16 +179,48 @@ const mutators = ZfxMutator.registry(clientTransaction, {
   }),
   retriedInsert: ZfxMutator.make({
     payload: Schema.Struct({ id: Schema.String, failingRuns: Schema.Number }),
+    success: Schema.Number,
     mutator: Effect.fn(function* () {
       yield* clientTransaction.use(async () => {});
+      return 0;
     }),
   }),
   commitFails: noop,
+  returnsSuccess: ZfxMutator.make({
+    payload: Schema.String,
+    success: Schema.Struct({ createdAt: Schema.DateTimeUtcFromMillis }),
+    mutator: (id) => insertMessage(id).pipe(Effect.as({ createdAt: DateTime.makeUnsafe(0) })),
+  }),
+  returnsSuccessWithoutOverride: ZfxMutator.make({
+    payload: Schema.String,
+    success: Schema.Struct({ createdAt: Schema.DateTimeUtcFromMillis }),
+    mutator: (id) => insertMessage(id).pipe(Effect.as({ createdAt: DateTime.makeUnsafe("2027-01-02T12:00:00Z") })),
+  }),
+  returnsInvalidSuccess: ZfxMutator.make({
+    payload: Schema.String,
+    success: Schema.Number,
+    mutator: (id) => insertMessage(id).pipe(Effect.as(0)),
+  }),
+  returnsUndeclaredValue: ZfxMutator.make({
+    payload: Schema.String,
+    mutator: (id) => insertMessage(id).pipe(Effect.as("unsent")),
+  }),
+  clientYieldsDeclaredError: ZfxMutator.make({
+    payload: Schema.String,
+    error: MessageLimitExceeded,
+    mutator: (id) => insertMessage(id).pipe(Effect.andThen(messageLimitExceeded)),
+  }),
+  yieldsDeclaredError: insertWithDeclaredError,
+  yieldsDeclaredErrorInsideTransaction: insertWithDeclaredError,
+  yieldsUndeclaredErrorInsideTransaction: insertWithDeclaredError,
+  diesWithDeclaredError: insertWithDeclaredError,
+  diesWithDeclaredErrorInsideTransaction: insertWithDeclaredError,
 });
 
 // How each server transaction ended, as `execute` returned it to the override.
 const retriedInsertExits: Exit.Exit<number, unknown>[] = [];
 const commitFailsExits: Exit.Exit<void, unknown>[] = [];
+const returnsInvalidSuccessExits: Exit.Exit<string, unknown>[] = [];
 
 // Server-only behaviour. Mutators that aren't overridden run their shared body in a server transaction.
 const serverMutators = ZfxMutator.server(mutators, {
@@ -270,6 +320,26 @@ const serverMutators = ZfxMutator.server(mutators, {
     commitFailsExits.push(exit);
     return yield* exit;
   }),
+  returnsSuccess: (id) =>
+    insertMessage(id).pipe(
+      Effect.as({ createdAt: DateTime.makeUnsafe("2027-01-02T12:00:00Z") }),
+      serverTransaction.execute,
+    ),
+  // Only the transaction returns something other than the success.
+  returnsInvalidSuccess: Effect.fn(function* (id) {
+    const exit = yield* insertMessage(id).pipe(Effect.as("secret"), serverTransaction.execute, Effect.exit);
+    returnsInvalidSuccessExits.push(exit);
+    yield* exit;
+    return 0;
+  }),
+  yieldsDeclaredError: () => messageLimitExceeded,
+  yieldsDeclaredErrorInsideTransaction: (id) =>
+    insertMessage(id).pipe(Effect.andThen(messageLimitExceeded), serverTransaction.execute),
+  yieldsUndeclaredErrorInsideTransaction: (id) =>
+    insertMessage(id).pipe(Effect.andThen(new Unauthorized()), serverTransaction.execute),
+  diesWithDeclaredError: () => Effect.die(messageLimitExceeded),
+  diesWithDeclaredErrorInsideTransaction: (id) =>
+    insertMessage(id).pipe(Effect.andThen(Effect.die(messageLimitExceeded)), serverTransaction.execute),
   // A plain Drizzle insert (no `ON CONFLICT`): since Zero 1.9, CRUD `insert` ignores primary-key collisions.
   rawInsertDuplicate: Effect.fn(function* (id) {
     yield* serverTransaction
@@ -918,7 +988,7 @@ it.live(
 
     const id = nanoid();
     const result = yield* Effect.promise(() => z.mutate(mutators.retriedInsert({ id, failingRuns: 2 })).server);
-    expect(result).toEqual({ type: "success" });
+    expect(result).toEqual({ type: "success", data: 3 });
     // The override's transaction succeeded with the third run, which is the one that committed.
     expect(retriedInsertExits.at(-1)).toEqual(Exit.succeed(3));
     const rows = yield* Effect.promise(() => rawDb`select body from messages where id = ${id}`);
@@ -1549,4 +1619,111 @@ it.live(
       ]);
     }
   }, Effect.provide(AtomRegistry.layer)),
+);
+
+it.live.each(["returnsSuccess", "returnsSuccessWithoutOverride"] as const)(
+  "a mutator's success is what the server's transaction returned: %s",
+  Effect.fn(function* (name) {
+    const z = yield* initZero;
+
+    const mutation = yield* ZfxClient.mutate(z, mutators[name](nanoid()));
+
+    expect(yield* mutation.server).toEqual({ createdAt: DateTime.makeUnsafe("2027-01-02T12:00:00Z") });
+  }),
+);
+
+it.live(
+  "a transaction that returns something other than the mutator's success rolls back, without showing it to the client",
+  Effect.fn(function* () {
+    const z = yield* initZero;
+
+    const mutation = yield* ZfxClient.mutate(z, mutators.returnsInvalidSuccess(nanoid()));
+
+    const serverError = yield* Effect.flip(mutation.server);
+    expect(serverError).toMatchObject({ _tag: "MutationError", type: "app", message: "Internal error" });
+    expect(JSON.stringify(serverError)).not.toContain("secret");
+    const exit = returnsInvalidSuccessExits.at(-1)!;
+    expect(Exit.isFailure(exit) && Cause.squash(exit.cause)).toMatchObject({ _tag: "SuccessEncodeError" });
+    expect(yield* Effect.promise(() => ddb.select().from(messages))).toEqual([]);
+  }),
+);
+
+it.live(
+  "a value the mutator doesn't declare isn't sent to the client",
+  Effect.fn(function* () {
+    const z = yield* initZero;
+
+    const result = yield* Effect.promise(() => z.mutate(mutators.returnsUndeclaredValue(nanoid())).server);
+    expect(result).toEqual({ type: "success" });
+  }),
+);
+
+it.live(
+  "a success the server didn't send fails only the server outcome, though the mutation is applied",
+  Effect.fn(function* () {
+    yield* initZero;
+
+    // A newer client, whose mutator declares a success the server's doesn't.
+    const newerMutators = ZfxMutator.registry(clientTransaction, {
+      returnsUndeclaredValue: ZfxMutator.make({
+        payload: Schema.String,
+        success: Schema.String,
+        mutator: (id) => insertMessage(id).pipe(Effect.as("sent")),
+      }),
+    });
+    const z = yield* ZfxClient.make(newerMutators, {
+      userID: null,
+      server: "http://localhost:4848",
+      mutateURL: "http://localhost:3000/push",
+    });
+    const id = nanoid();
+    const mutation = yield* ZfxClient.mutate(z, newerMutators.returnsUndeclaredValue(id));
+
+    yield* mutation.client;
+    expect(yield* Effect.flip(mutation.server)).toMatchObject({
+      _tag: "SuccessDecodeError",
+      mutator: "returnsUndeclaredValue",
+    });
+    expect(yield* Effect.promise(() => ddb.select().from(messages))).toMatchObject([{ id }]);
+  }),
+);
+
+it.live(
+  "a declared error fails both outcomes as it is when the client mutator fails",
+  Effect.fn(function* () {
+    const z = yield* initZero;
+
+    const mutation = yield* ZfxClient.mutate(z, mutators.clientYieldsDeclaredError(nanoid()));
+
+    expect(yield* Effect.flip(mutation.client)).toEqual(messageLimitExceeded);
+    expect(yield* Effect.flip(mutation.server)).toEqual(messageLimitExceeded);
+  }),
+);
+
+it.live.each(["yieldsDeclaredError", "yieldsDeclaredErrorInsideTransaction"] as const)(
+  "a declared error fails only the server outcome when the server mutator fails: %s",
+  Effect.fn(function* (name) {
+    const z = yield* initZero;
+
+    const mutation = yield* ZfxClient.mutate(z, mutators[name](nanoid()));
+
+    yield* mutation.client;
+    expect(yield* Effect.flip(mutation.server)).toEqual(messageLimitExceeded);
+    expect(yield* Effect.promise(() => ddb.select().from(messages))).toEqual([]);
+  }),
+);
+
+it.live.each([
+  "yieldsUndeclaredErrorInsideTransaction",
+  "diesWithDeclaredError",
+  "diesWithDeclaredErrorInsideTransaction",
+] as const)(
+  "an undeclared error or a defect stays a MutationError: %s",
+  Effect.fn(function* (name) {
+    const z = yield* initZero;
+
+    const mutation = yield* ZfxClient.mutate(z, mutators[name](nanoid()));
+
+    expect(yield* Effect.flip(mutation.server)).toMatchObject({ _tag: "MutationError", type: "app" });
+  }),
 );
